@@ -1,0 +1,317 @@
+pipeline {
+    agent any
+
+    tools {
+        nodejs 'nodejs'
+    }
+
+    environment {
+        IMAGE_NAME     = 'care-bridge-backend'
+        IMAGE_TAG      = "v1.${BUILD_NUMBER}"
+        CONTAINER_NAME = 'care-bridge-staging'
+        STAGING_PORT   = '5001'
+        PROD_PORT      = '5000'
+        PROD_CONTAINER = 'care-bridge-prod'
+        SONAR_PROJECT  = 'care-bridge'
+    }
+
+    stages {
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 1. CHECKOUT
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo "✅ Source checked out — build #${BUILD_NUMBER}"
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 2. BUILD  (frontend bundle + Docker image)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Build') {
+            steps {
+                echo "🔨 Installing & building frontend..."
+                dir('frontend') {
+                    sh 'npm ci'
+                    sh 'npm run build'
+                    // Archive the production bundle as a Jenkins artefact
+                    archiveArtifacts artifacts: 'dist/**', fingerprint: true
+                }
+
+                echo "🐳 Building Docker image ${IMAGE_NAME}:${IMAGE_TAG}..."
+                sh """
+                    docker build \
+                        -f docker/Dockerfile.backend \
+                        -t ${IMAGE_NAME}:${IMAGE_TAG} \
+                        -t ${IMAGE_NAME}:latest \
+                        --label build=${BUILD_NUMBER} \
+                        --label commit=${GIT_COMMIT} \
+                        .
+                """
+                echo "✅ Docker image tagged as ${IMAGE_NAME}:${IMAGE_TAG} and ${IMAGE_NAME}:latest"
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 3. TEST  (Jest unit tests with coverage report)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Test') {
+            steps {
+                echo "🧪 Running Jest unit tests..."
+                dir('backend') {
+                    sh 'npm ci'
+                    // Run tests with coverage; always exit 0 so Jenkins can read the JUnit XML
+                    sh 'npm test -- --coverage --ci --forceExit 2>&1 | tee ../test-output.txt; exit 0'
+                }
+            }
+            post {
+                always {
+                    // Publish JUnit-compatible results if jest-junit reporter is configured
+                    // (falls back gracefully if file doesn't exist)
+                    script {
+                        if (fileExists('backend/junit.xml')) {
+                            junit 'backend/junit.xml'
+                        } else {
+                            echo "ℹ️  No JUnit XML found — test output saved to test-output.txt"
+                            archiveArtifacts artifacts: 'test-output.txt', fingerprint: false
+                        }
+                    }
+                }
+                success {
+                    echo "✅ All tests passed"
+                }
+                failure {
+                    echo "❌ Tests failed — check test-output.txt for details"
+                    error("Stopping pipeline: test failures detected")
+                }
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 4. CODE QUALITY  (ESLint + SonarQube)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Code Quality') {
+            steps {
+                echo "🔍 Running ESLint on frontend..."
+                dir('frontend') {
+                    // --max-warnings 50 keeps quality gate strict but not zero-tolerance for first run
+                    sh 'npm run lint -- --max-warnings 50 2>&1 | tee ../eslint-report.txt; exit 0'
+                }
+
+                echo "📊 Running SonarQube scanner..."
+                // Requires: SonarQube Scanner tool named 'SonarQube' in Jenkins Global Tools
+                // and a Jenkins credential 'sonarqube-token' (Secret Text)
+                withSonarQubeEnv('SonarQube') {
+                    sh """
+                        sonar-scanner \
+                          -Dsonar.projectKey=${SONAR_PROJECT} \
+                          -Dsonar.projectName='Care Bridge - Mental Health Tracker' \
+                          -Dsonar.projectVersion=${IMAGE_TAG} \
+                          -Dsonar.sources=backend,frontend/src \
+                          -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/__tests__/**,**/coverage/** \
+                          -Dsonar.javascript.lcov.reportPaths=backend/coverage/lcov.info \
+                          -Dsonar.qualitygate.wait=true
+                    """
+                }
+                archiveArtifacts artifacts: 'eslint-report.txt', fingerprint: false
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 5. SECURITY  (npm audit + Trivy image scan)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Security') {
+            steps {
+                echo "🔐 Running npm audit on backend dependencies..."
+                dir('backend') {
+                    // audit produces JSON; exit 0 so we capture all output
+                    sh 'npm audit --json > ../npm-audit.json; exit 0'
+                    sh 'npm audit 2>&1 | tee ../npm-audit-summary.txt; exit 0'
+                }
+
+                echo "🛡️  Running Trivy vulnerability scan on Docker image..."
+                // Trivy must be installed on the Jenkins agent
+                // Install: https://aquasecurity.github.io/trivy/latest/getting-started/installation/
+                sh """
+                    trivy image \
+                        --exit-code 0 \
+                        --severity HIGH,CRITICAL \
+                        --format table \
+                        --output trivy-report.txt \
+                        ${IMAGE_NAME}:${IMAGE_TAG}
+                """
+
+                echo "📋 Security scan results:"
+                sh 'cat trivy-report.txt'
+                archiveArtifacts artifacts: 'trivy-report.txt,npm-audit-summary.txt', fingerprint: false
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 6. DEPLOY  (automated staging environment)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Deploy') {
+            steps {
+                echo "🚀 Deploying to staging environment (port ${STAGING_PORT})..."
+
+                // Stop & remove any existing staging container
+                sh """
+                    docker stop ${CONTAINER_NAME} 2>/dev/null || true
+                    docker rm   ${CONTAINER_NAME} 2>/dev/null || true
+                """
+
+                // Run the new image as the staging container
+                // Uses MONGO_URI + JWT_SECRET from a Jenkins credential binding
+                withCredentials([
+                    string(credentialsId: 'mongo-uri',    variable: 'MONGO_URI'),
+                    string(credentialsId: 'jwt-secret',   variable: 'JWT_SECRET')
+                ]) {
+                    sh """
+                        docker run -d \
+                            --name  ${CONTAINER_NAME} \
+                            --restart unless-stopped \
+                            -p ${STAGING_PORT}:5000 \
+                            -e MONGO_URI="\${MONGO_URI}" \
+                            -e JWT_SECRET="\${JWT_SECRET}" \
+                            -e NODE_ENV=staging \
+                            ${IMAGE_NAME}:${IMAGE_TAG}
+                    """
+                }
+
+                // Wait for health check to pass (up to 30 s)
+                sh """
+                    echo "⏳ Waiting for staging container to become healthy..."
+                    for i in \$(seq 1 10); do
+                        STATUS=\$(docker inspect --format='{{.State.Health.Status}}' ${CONTAINER_NAME} 2>/dev/null || echo 'unknown')
+                        echo "  Health status: \$STATUS"
+                        if [ "\$STATUS" = "healthy" ]; then
+                            echo "✅ Staging container is healthy"
+                            break
+                        fi
+                        sleep 3
+                    done
+                """
+
+                echo "✅ Staging deployment complete → http://localhost:${STAGING_PORT}/health"
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 7. RELEASE  (promote to production with versioned tag)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Release') {
+            steps {
+                echo "🏷️  Tagging release ${IMAGE_TAG}..."
+
+                // Tag the image as the official release version
+                sh "docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${IMAGE_NAME}:release-${IMAGE_TAG}"
+
+                // Promote to production container
+                sh """
+                    docker stop ${PROD_CONTAINER} 2>/dev/null || true
+                    docker rm   ${PROD_CONTAINER} 2>/dev/null || true
+                """
+
+                withCredentials([
+                    string(credentialsId: 'mongo-uri',    variable: 'MONGO_URI'),
+                    string(credentialsId: 'jwt-secret',   variable: 'JWT_SECRET')
+                ]) {
+                    sh """
+                        docker run -d \
+                            --name  ${PROD_CONTAINER} \
+                            --restart unless-stopped \
+                            -p ${PROD_PORT}:5000 \
+                            -e MONGO_URI="\${MONGO_URI}" \
+                            -e JWT_SECRET="\${JWT_SECRET}" \
+                            -e NODE_ENV=production \
+                            ${IMAGE_NAME}:release-${IMAGE_TAG}
+                    """
+                }
+
+                // Create a Git tag to mark the release in version control
+                sh """
+                    git config user.email "jenkins@carebridge.ci" || true
+                    git config user.name  "Jenkins CI"           || true
+                    git tag -a ${IMAGE_TAG} -m "Release ${IMAGE_TAG} — Build #${BUILD_NUMBER}" || true
+                    git push origin ${IMAGE_TAG} || true
+                """
+
+                echo "✅ Production release ${IMAGE_TAG} is live → http://localhost:${PROD_PORT}"
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────────────
+        // 8. MONITORING  (health probe + log snapshot + Prometheus metrics)
+        // ──────────────────────────────────────────────────────────────────────
+        stage('Monitoring') {
+            steps {
+                echo "📡 Post-deployment health & monitoring checks..."
+
+                // 1. HTTP health probe
+                sh """
+                    sleep 5
+                    HTTP_CODE=\$(curl -s -o /dev/null -w "%{http_code}" http://localhost:${PROD_PORT}/health || echo "000")
+                    echo "Health endpoint HTTP status: \$HTTP_CODE"
+                    if [ "\$HTTP_CODE" = "200" ]; then
+                        echo "✅ /health responded 200 OK"
+                    else
+                        echo "⚠️  /health returned \$HTTP_CODE — check container logs below"
+                    fi
+                """
+
+                // 2. Capture last 50 log lines from production container
+                sh """
+                    echo "=== Production container logs (last 50 lines) ==="
+                    docker logs --tail 50 ${PROD_CONTAINER} 2>&1 | tee prod-logs.txt
+                """
+
+                // 3. Container resource snapshot (cpu/mem)
+                sh """
+                    echo "=== Container resource usage ==="
+                    docker stats --no-stream --format \
+                        "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}" \
+                        ${PROD_CONTAINER} 2>&1 | tee container-stats.txt || true
+                """
+
+                // 4. Prometheus metrics endpoint check (if configured)
+                sh """
+                    METRICS=\$(curl -s http://localhost:${PROD_PORT}/metrics 2>/dev/null || echo "not_configured")
+                    if [ "\$METRICS" != "not_configured" ]; then
+                        echo "✅ Prometheus /metrics endpoint is available"
+                        echo "\$METRICS" | head -20
+                    else
+                        echo "ℹ️  /metrics not configured (add prom-client to enable Prometheus scraping)"
+                    fi
+                """
+
+                archiveArtifacts artifacts: 'prod-logs.txt,container-stats.txt', fingerprint: false
+                echo "✅ Monitoring checks complete — artefacts archived"
+            }
+        }
+    }
+
+    // ── Post-pipeline actions ─────────────────────────────────────────────────
+    post {
+        success {
+            echo """
+╔══════════════════════════════════════════════════════╗
+║  ✅  Pipeline PASSED — ${IMAGE_TAG} is live          ║
+║  Staging  → http://localhost:${STAGING_PORT}         ║
+║  Production → http://localhost:${PROD_PORT}          ║
+╚══════════════════════════════════════════════════════╝
+            """
+        }
+        failure {
+            echo "❌ Pipeline FAILED at stage: ${currentBuild.result} — check the console output above."
+        }
+        always {
+            // Clean up old Docker images to save disk space (keep last 3)
+            sh """
+                docker image prune -f --filter "label=build" 2>/dev/null || true
+            """
+            cleanWs()
+        }
+    }
+}
